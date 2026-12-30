@@ -1,31 +1,43 @@
 package com.convocapro.exam;
 
+import com.convocapro.auth.AuthService;
+import com.convocapro.history.HistoryService;
 import com.convocapro.user.*;
+import jakarta.transaction.Transactional;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.*;
 
 @Service
 public class ExamService {
+    private static final int MAX_FULL_QUESTIONS = 200;
     private final QuestionRepository questions;
-    private final AppUserRepository users;
+    private final AuthService auth;
     private final QuestionClassifier classifier;
     private final FeedbackService feedbackService;
+    private final HistoryService history;
 
     public ExamService(
             QuestionRepository questions,
-            AppUserRepository users,
+            AuthService auth,
             QuestionClassifier classifier,
-            FeedbackService feedbackService
+            FeedbackService feedbackService,
+            HistoryService history
     ) {
         this.questions = questions;
-        this.users = users;
+        this.auth = auth;
         this.classifier = classifier;
         this.feedbackService = feedbackService;
+        this.history = history;
     }
 
     public List<QuestionResponse> demo(int count) {
-        List<Question> list = questions.findByProfile(ProfileType.DEMO);
+        // El banco de Railway identifica la demo por tipo de examen. Los datos
+        // de ejemplo anteriores solo la identifican por perfil.
+        List<Question> list = questions.findByExamType("DEMO");
+        if (list.isEmpty()) list = questions.findByProfile(ProfileType.DEMO);
         Collections.shuffle(list);
         return list.stream().limit(Math.max(1, count)).map(QuestionResponse::from).toList();
     }
@@ -41,46 +53,55 @@ public class ExamService {
                             badgeFromExamType(examType),
                             descriptionFromExamType(examType),
                             Math.toIntExact(summary.getQuestions()),
-                            true
+                            true,
+                            BankAccess.profileOf(examType)
                     );
                 })
                 .toList();
     }
 
-    public List<QuestionResponse> full(Long userId, String examType) {
-        AppUser user = users.findById(userId).orElseThrow(() -> new IllegalArgumentException("User not found"));
+    public List<QuestionResponse> full(Long userId, String examType, String authorization) {
+        AppUser user = auth.requireExamOwner(authorization, userId, false);
         ProfileType profile = user.getProfile();
 
         if (profile == ProfileType.FULL) profile = ProfileType.TECNICO;
         if (profile == ProfileType.DEMO) profile = ProfileType.TECNICO;
 
-        String type = (examType == null || examType.isBlank()) ? "GENERIC" : examType.trim().toUpperCase();
-
-        List<Question> list = questions.findByExamType( type);
+        String type = (examType == null || examType.isBlank()) ? "GENERIC" : examType.trim().toUpperCase(Locale.ROOT);
+        BankAccess.requireBank(user, type);
+        BankAccess.requireAttempt(user);
+        List<Question> list = questions.findByExamType(type);
 
         // Backward compatibility: old questions may have NULL examType. If GENERIC returns empty, use old profile query.
         if (list.isEmpty() && "GENERIC".equals(type)) {
-            list = questions.findByProfile(profile);
+            list = new ArrayList<>(questions.findByProfile(profile).stream()
+                    .filter(q -> q.getExamType() == null || q.getExamType().isBlank()).toList());
         }
 
         Collections.shuffle(list);
-        return list.stream().limit(200).map(QuestionResponse::from).toList();
+        return list.stream().limit(MAX_FULL_QUESTIONS).map(QuestionResponse::from).toList();
     }
 
-    public ExamResultResponse submit(SubmitExamRequest req) {
+    @Transactional
+    public ExamResultResponse submit(SubmitExamRequest req, String authorization) {
         AppUser user = null;
-        if (req.userId() != null) {
-            user = users.findById(req.userId()).orElse(null);
-        }
-
-        if (user != null) {
-            int used = user.getRetriesUsed() == null ? 0 : user.getRetriesUsed();
-            int limit = user.getRetryLimit() == null ? 3 : user.getRetryLimit();
-            if (used >= limit) {
-                throw new IllegalArgumentException("Retry limit reached");
+        int used = 0;
+        boolean demo = req.userId() == null;
+        if (!demo) {
+            // Lock the session row until grading and the attempt counter commit together.
+            user = auth.requireExamOwner(authorization, req.userId(), true);
+            used = BankAccess.requireAttempt(user);
+            if (req.expectedRetriesUsed() != null && req.expectedRetriesUsed() != used) {
+                throw new IllegalStateException("El contador de intentos cambió. Vuelve a Simulacros para consultarlo.");
             }
-            user.setRetriesUsed(used + 1);
-            users.save(user);
+        } else if (authorization != null && !authorization.isBlank()) {
+            user = auth.currentUserForUpdate(authorization);
+        }
+        if (req.answers() == null || req.answers().isEmpty()) {
+            throw new IllegalArgumentException("No hay respuestas para calificar");
+        }
+        if (!demo && req.answers().size() > MAX_FULL_QUESTIONS) {
+            throw new IllegalArgumentException("El simulacro admite hasta " + MAX_FULL_QUESTIONS + " preguntas.");
         }
 
         int score = 0;
@@ -88,8 +109,33 @@ public class ExamService {
         Map<String, Integer> correctByCat = new LinkedHashMap<>();
         List<ExamResultResponse.QuestionReview> review = new ArrayList<>();
 
+        // Cargar el banco en bloque. El orden de la consulta no determina
+        // el orden de la revisión ni el del historial.
+        Set<Long> answeredQuestions = new HashSet<>();
         for (AnswerRequest answer : req.answers()) {
-            Question q = questions.findById(answer.questionId()).orElseThrow();
+            if (answer == null || answer.questionId() == null || answer.selectedOption() == null
+                    || !answer.selectedOption().matches("[A-Da-d]")) {
+                throw new IllegalArgumentException("Respuesta inválida");
+            }
+            if (!answeredQuestions.add(answer.questionId())) {
+                throw new IllegalArgumentException("Cada pregunta debe tener una sola respuesta.");
+            }
+        }
+        Map<Long, Question> byId = new HashMap<>();
+        questions.findAllById(answeredQuestions).forEach(q -> byId.put(q.getId(), q));
+        boolean useDemoBank = demo && questions.existsByExamType("DEMO");
+        Set<String> examTypes = new HashSet<>();
+        for (AnswerRequest answer : req.answers()) {
+            Question q = byId.get(answer.questionId());
+            if (q == null) throw new IllegalArgumentException("Pregunta inválida");
+            if (!demo) {
+                BankAccess.requireBank(user, q.getExamType());
+                String type = q.getExamType();
+                examTypes.add(type == null || type.isBlank() ? "GENERIC" : type);
+            } else if (!(useDemoBank
+                    ? "DEMO".equals(q.getExamType()) : q.getProfile() == ProfileType.DEMO)) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+            }
             ClassificationResult classification = classifier.classify(q.getQuestionText());
             String category = classification.category();
 
@@ -131,7 +177,13 @@ public class ExamService {
 
         double percentage = req.answers().isEmpty() ? 0.0 : Math.round(score * 10000.0 / req.answers().size()) / 100.0;
         String feedback = feedbackService.generateGeneralFeedback(feedbackResults);
-        return new ExamResultResponse(score, req.answers().size(), percentage, categories, feedback, review);
+        ExamResultResponse result = new ExamResultResponse(score, req.answers().size(), percentage, categories, feedback, review);
+        if (user != null) {
+            if (!demo) user.setRetriesUsed(used + 1);
+            String type = demo ? "DEMO" : examTypes.size() == 1 ? examTypes.iterator().next() : "MIXED";
+            history.recordAttempt(user.getId(), type, result, byId);
+        }
+        return result;
     }
 
     private String titleFromExamType(String examType) {

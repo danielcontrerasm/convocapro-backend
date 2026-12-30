@@ -8,7 +8,8 @@ import java.util.List;
 public interface QuestionRepository extends JpaRepository<Question, Long> {
     List<Question> findByProfile(ProfileType profile);
     List<Question> findByProfileAndExamType(ProfileType profile, String examType);
-    List<Question> findByExamType( String examType);
+    List<Question> findByExamType(String examType);
+    boolean existsByExamType(String examType);
 
     @Query("""
             select q.examType as examType, count(q) as questions

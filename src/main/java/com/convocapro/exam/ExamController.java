@@ -21,9 +21,10 @@ public class ExamController {
     @GetMapping("/full")
     public List<QuestionResponse> full(
             @RequestParam Long userId,
+            @RequestHeader(name = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "GENERIC") String examType
     ) {
-        return service.full(userId, examType);
+        return service.full(userId, examType, authorization);
     }
     
     @GetMapping
@@ -32,7 +33,8 @@ public class ExamController {
     }
 
     @PostMapping("/submit")
-    public ExamResultResponse submit(@RequestBody SubmitExamRequest req) {
-        return service.submit(req);
+    public ExamResultResponse submit(@RequestBody SubmitExamRequest req,
+            @RequestHeader(name = "Authorization", required = false) String authorization) {
+        return service.submit(req, authorization);
     }
 }

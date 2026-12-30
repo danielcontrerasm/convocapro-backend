@@ -1,0 +1,10 @@
+.env*
+*.sql.gz
+*.dump
+*.tsv
+*.jsonl
+explicaciones.json
+CLAVES-PARA-REVISAR.md
+target/
+.idea/
+.DS_Store
